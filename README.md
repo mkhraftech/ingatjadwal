@@ -1,5 +1,21 @@
 # IngatJadwal
 
+## Pemeriksaan kemudahan penggunaan OPCS
+
+Gunakan data contoh. Minta calon pengguna menyelesaikan tugas tanpa diarahkan.
+Catat waktu, titik kebingungan, dan apakah hasilnya sesuai harapan pengguna.
+
+| Produk | Tugas yang dicoba |
+| --- | --- |
+| IngatJadwal | Isi slot kosong, catat hasil pengingat, lalu pindahkan sesi ke tanggal lain. |
+| BookingRame | Cari kamar kosong dan konfirmasi satu reservasi. |
+| OPC UMKM Landing | Temukan produk, buka detailnya, lalu mulai pemesanan WhatsApp. |
+
+Untuk IngatJadwal, terapkan migration
+`202611250001_prevent_duplicate_appointment_slots.sql` sebelum deploy versi ini
+agar database juga menolak dua penyimpanan serentak pada jam mulai yang sama
+dalam satu fasilitas.
+
 ## Mengaktifkan Web Push
 
 1. Dari folder `app`, tautkan CLI ke project Supabase IngatJadwal. Jalankan

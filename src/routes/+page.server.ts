@@ -52,7 +52,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 	if (!facility) redirect(303, '/setup');
 	const requestedView = url.searchParams.get('view') ?? 'dashboard';
 	const view = requestedView === 'kalender' ? 'jadwal' : requestedView;
-	if (view === 'pengaturan' && !['owner', 'admin'].includes(facility.role)) redirect(303, '/');
+	const canManageSettings = ['owner', 'admin'].includes(facility.role);
 	const mode = url.searchParams.get('mode');
 	const scheduleView: 'calendar' | 'week' | 'table' = mode === 'table'
 		? 'table'
@@ -63,7 +63,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 		? { start: `${calendarWeek.start}T00:00:00+07:00`, end: `${calendarWeek.end}T00:00:00+07:00` }
 		: { start: calendarMonth.start, end: calendarMonth.end };
 	const needsDashboard = view === 'dashboard' || view === 'pengingat';
-	const needsSettings = view === 'pengaturan' || view === 'jadwal';
+	const needsSettings = (view === 'pengaturan' && canManageSettings) || view === 'jadwal' || view === 'dashboard';
 	const today = isoDateInJakarta(new Date());
 	const [dashboard, patients, calendarRows, scheduleRows, settings, reminderCounts] = await Promise.all([
 		needsDashboard ? dashboardData(locals.supabase, facility.id) : Promise.resolve(null),
@@ -85,7 +85,7 @@ export const load: PageServerLoad = async ({ url, locals }) => {
 			const reminderStage = reminder.stage === 'day_of' ? 'today' : reminder.stage;
 			return relatedAppointment?.uid === appointment.uid && reminderStage === expectedStage;
 		});
-		const stage = task && (expectedStage === 'today' || new Date(task.due_at).getTime() <= Date.now()) ? expectedStage : null;
+		const stage = task ? expectedStage : null;
 		return {
 			uid: appointment.uid,
 			name: patient?.display_name ?? 'Pasien',
@@ -155,7 +155,11 @@ export const actions: Actions = {
 		if (!user || !locals.supabase) redirect(303, '/login');
 		const facility = await getFacility(locals.supabase);
 		if (!facility) redirect(303, '/setup');
-		try { await saveAppointment(locals.supabase, facility.id, user.id, await request.formData()); return { success: 'Jadwal sesi berhasil dibuat.' }; }
+		try {
+			const fields = await request.formData();
+			const appointmentUid = await saveAppointment(locals.supabase, facility.id, user.id, fields);
+			return { appointmentUid, success: fields.get('move_mode') === 'swap' ? 'Jadwal kedua pasien berhasil ditukar.' : fields.get('appointment_uid') ? 'Jadwal berhasil dipindahkan.' : 'Jadwal sesi berhasil dibuat.' };
+		}
 		catch (error) { return fail(400, { error: error instanceof Error ? error.message : 'Jadwal belum dapat disimpan.' }); }
 	},
 	deleteAppointment: async ({ request, locals }) => {

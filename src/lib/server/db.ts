@@ -19,7 +19,6 @@ export async function getFacility(supabase: SupabaseClient) {
 }
 
 export async function pendingReminderCounts(supabase: SupabaseClient, facilityId: string, today: string) {
-	const now = new Date().toISOString();
 	const stages = ['day_of', 'h1', 'h2'] as const;
 	const counts = await Promise.all(stages.map(async (stage, offset) => {
 		const midnight = Date.parse(today + 'T00:00:00+07:00');
@@ -29,14 +28,14 @@ export async function pendingReminderCounts(supabase: SupabaseClient, facilityId
 			.select('uid, appointments!inner(starts_at, status, deleted_at, patients!inner(deleted_at))', { count: 'exact', head: true })
 			.eq('facility_id', facilityId)
 			.eq('stage', stage)
-			.in('status', ['pending', 'opened_whatsapp'])
+			.in('status', ['pending', 'opened_whatsapp', 'follow_up'])
 			.is('deleted_at', null)
 			.in('appointments.status', ['scheduled', 'confirmed'])
 			.is('appointments.deleted_at', null)
 			.is('appointments.patients.deleted_at', null)
 			.gte('appointments.starts_at', start)
 			.lt('appointments.starts_at', end);
-		const { count, error } = await (stage === 'day_of' ? query : query.lte('due_at', now));
+		const { count, error } = await query;
 		if (error) throw new Error(error.message);
 		return count ?? 0;
 	}));
@@ -184,32 +183,57 @@ export async function savePatient(supabase: SupabaseClient, facilityId: string, 
 }
 
 export async function saveAppointment(supabase: SupabaseClient, facilityId: string, userId: string, form: FormData) {
+	const appointmentUid = String(form.get('appointment_uid') ?? '');
+	if (appointmentUid && form.get('move_mode')) {
+		const { data, error } = await supabase.rpc('move_appointment_to_slot', {
+			p_facility: facilityId, p_source: appointmentUid, p_source_start: form.get('source_start'),
+			p_date: form.get('date'), p_slot: form.get('schedule_slot_uid'),
+			p_location: form.get('location_uid') || null, p_target: form.get('target_uid') || null,
+			p_mode: form.get('move_mode')
+		});
+		if (error) throw new Error(error.code === 'PGRST202' ? 'Terapkan migration pindah jadwal sebelum menggunakan fitur ini.' : error.message);
+		return data as string;
+	}
+	if (appointmentUid) throw new Error('Gunakan aksi pindah jadwal dari kalender.');
 	const patientUid = String(form.get('patient_uid') ?? '');
 	const date = String(form.get('date') ?? '');
-	const time = String(form.get('time') ?? '');
 	const slotUid = String(form.get('schedule_slot_uid') ?? '');
-	let end = String(form.get('end_time') ?? '');
-	if (slotUid) {
-		const { data: slot, error } = await supabase.from('facility_schedule_slots')
-			.select('weekday, slot_time, slot_end').eq('facility_id', facilityId)
-			.eq('uid', slotUid).is('deleted_at', null).maybeSingle();
-		const weekday = new Date(date + 'T00:00:00Z').getUTCDay();
-		if (error || !slot || (weekday === 0 ? 7 : weekday) !== slot.weekday || slot.slot_time.slice(0, 5) !== time) {
-			throw new Error('Slot sudah berubah atau tidak tersedia. Pilih kembali dari kalender.');
-		}
-		end = slot.slot_end.slice(0, 5);
+	const day = new Date(date + 'T00:00:00Z');
+	if (!slotUid || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(day.valueOf()) || day.toISOString().slice(0, 10) !== date) {
+		throw new Error('Pilih slot kosong dari kalender.');
 	}
+	const { data: slot, error: slotError } = await supabase.from('facility_schedule_slots')
+		.select('weekday, slot_time, slot_end').eq('facility_id', facilityId)
+		.eq('uid', slotUid).is('deleted_at', null).maybeSingle();
+	if (slotError || !slot || (day.getUTCDay() || 7) !== slot.weekday) {
+		throw new Error('Slot tidak tersedia. Pilih kembali dari kalender.');
+	}
+	const time = slot.slot_time.slice(0, 5);
+	const end = slot.slot_end.slice(0, 5);
 	const duration = scheduleDuration(time, end);
 	const locationUid = String(form.get('location_uid') ?? '');
 	const location = String(form.get('location') ?? 'Unit Rehabilitasi').trim();
 	if (!patientUid || !locationUid || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time) || !Number.isInteger(duration) || duration < 15 || duration > 240) throw new Error('Periksa pasien, lokasi, tanggal, waktu, dan durasi sesi.');
-	const { data: patient, error: patientError } = await supabase.from('patients').select('id').eq('uid', patientUid).eq('facility_id', facilityId).eq('active', true).is('deleted_at', null).single();
+	const { data: patient, error: patientError } = await supabase.from('patients').select('id')
+		.eq('uid', patientUid).eq('facility_id', facilityId).eq('active', true).is('deleted_at', null).maybeSingle();
 	if (patientError || !patient) throw new Error('Pasien tidak ditemukan pada fasilitas ini.');
 	const { data: selectedLocation, error: locationError } = await supabase.from('facility_locations').select('id, name').eq('uid', locationUid).eq('facility_id', facilityId).eq('active', true).is('deleted_at', null).single();
 	if (locationError || !selectedLocation) throw new Error('Lokasi tidak ditemukan atau sudah dinonaktifkan.');
 	const startsAt = new Date(`${date}T${time}:00+07:00`).toISOString();
-	const { error } = await supabase.from('appointments').insert({ facility_id: facilityId, patient_id: patient.id, location_id: selectedLocation.id, starts_at: startsAt, duration_minutes: duration, location: selectedLocation.name, created_by: userId, updated_by: userId });
+	const conflict = supabase.from('appointments').select('uid').eq('facility_id', facilityId)
+		.eq('starts_at', startsAt).is('deleted_at', null).in('status', ['scheduled', 'confirmed']);
+	const occupied = await conflict.limit(1);
+	if (occupied.error) throw new Error(occupied.error.message);
+	if (occupied.data?.length) throw new Error('Slot ini sudah terisi. Pilih jam yang lain.');
+
+	const fields = { location_id: selectedLocation.id, starts_at: startsAt, duration_minutes: duration,
+		location: selectedLocation.name, updated_by: userId };
+	const { data: saved, error } = await supabase.from('appointments')
+		.insert({ ...fields, facility_id: facilityId, patient_id: patient.id, created_by: userId }).select('uid').maybeSingle();
+	if (error?.code === '23505') throw new Error('Slot ini baru saja terisi. Pilih jam yang lain.');
 	if (error) throw new Error(error.message);
+	if (!saved) throw new Error('Jadwal tidak ditemukan atau sudah dibatalkan.');
+	return saved.uid as string;
 }
 
 export async function saveMessageTemplate(supabase: SupabaseClient, facilityId: string, userId: string, form: FormData) {
